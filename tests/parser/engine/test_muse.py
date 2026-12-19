@@ -210,3 +210,69 @@ def test_parallel_tool_calls_survive_detokenizer_holdback():
         ("get_weather", {"city": "Paris"}),
         ("get_weather", {"city": "Rome"}),
     ]
+
+
+def test_stream_string_before_parameter_closes():
+    tools = [_tool("write", {"code": {"type": "string"}})]
+    code = 'print("雪")\n</atem:paramX>\\end'
+    raw = _call("write", "write.code", code=code) + EOT
+    tokens = _tokens(raw)
+    deltas = replay_streaming(
+        _muse_parser(tokens, tools),
+        tokens,
+        chunk_size=1,
+        finished_on_last=True,
+        tools=tools,
+    )
+    before_close = len(_tokens(raw.split("</atem:parameter>")[0]))
+    prefix = collect_output(deltas[:before_close])
+    assert len(prefix.tool_calls) == 1
+    assert prefix.tool_calls[0]["name"] == "write"
+    assert (
+        prefix.tool_calls[0]["arguments"]
+        == json.dumps({"code": code}, ensure_ascii=False)[:-2]
+    )
+    assert collect_output(deltas).tool_calls[0]["arguments"] == json.dumps(
+        {"code": code}, ensure_ascii=False
+    )
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 17, 1024, None])
+def test_mixed_argument_types_and_multiple_invokes(chunk):
+    tools = [_tool("run", {"text": {"type": "string"}, "n": {"type": "integer"}})]
+    raw = (
+        _call("run", text="true", n="123", extra='[1,"x"]')
+        + f"{EOM}{H}"
+        + _call("run")
+        + EOT
+    )
+    assert _parse(raw, chunk, tools) == (
+        "",
+        "",
+        [("run", {"text": "true", "n": 123, "extra": [1, "x"]}), ("run", {})],
+    )
+
+
+def test_batch_skips_truncated_invoke():
+    tools = [_tool("run", {"text": {"type": "string"}})]
+    raw = _call("run", text="abc").split("</atem:parameter>")[0]
+    assert _parse(raw, None, tools)[2] == []
+    raw += f"{EOM}{H}" + _call("run", text="next") + EOT
+    assert _parse(raw, None, tools)[2] == [("run", {"text": "next"})]
+
+
+@MODES
+def test_duplicate_and_nullable_parameters(chunk):
+    tools = [
+        _tool("run", {"text": {"type": "string"}, "n": {"type": ["string", "null"]}})
+    ]
+    raw = _call("run", text="first", duplicate="second", n="null") + EOT
+    raw = raw.replace('name="duplicate"', 'name="text"')
+    assert _parse(raw, chunk, tools)[2] == [("run", {"text": "first", "n": None})]
+
+
+@MODES
+def test_angle_brackets_in_parameter_names(chunk):
+    params = {"a>b": "first", "x<y": "second"}
+    raw = _call("run", **params) + EOT
+    assert _parse(raw, chunk, [_tool("run")])[2] == [("run", params)]

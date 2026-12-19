@@ -96,7 +96,12 @@ def _drive(parser_cls, tok, gen_text, req=None, chunk=1):
                 if isinstance(fn, dict)
                 else getattr(fn, "arguments", None)
             )
-            tools.append((tc.index, name, args))
+            if name:
+                assert tc.index == len(tools)
+                tools.append((tc.index, name, args or ""))
+            elif args:
+                index, name, previous = tools[tc.index]
+                tools[tc.index] = (index, name, previous + args)
     return "".join(reasoning), "".join(content), tools
 
 

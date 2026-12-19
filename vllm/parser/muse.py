@@ -31,6 +31,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionTools
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
+    ArgValueExtender,
     ParserEngineConfig,
     ParserState,
     Transition,
@@ -41,6 +42,10 @@ from vllm.tool_parsers.utils import find_tool_name, get_function_tools
 from vllm.v1.token_buffer import rfind_tokens
 
 if TYPE_CHECKING:
+    from vllm.entrypoints.generate.base.protocol import (
+        DeltaMessage,
+        ExtractedToolCallInformation,
+    )
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.abstract_tool_parser import Tool
 
@@ -51,13 +56,12 @@ EOT = "<|eot|>"
 
 _RECIPIENT_RE = re.compile(r"to=([A-Za-z0-9_.\-]+)\s*$")
 _HEADER_TAIL_RE = re.compile(r"(?:t|to|to=[A-Za-z0-9_.\-]{0,256})$")
-_INVOKE_RE = re.compile(
-    r'<atem:invoke\b[^<>]*?\bname="([^"]+)"[^<>]*>(.*?)</atem:invoke>', re.DOTALL
-)
+_INVOKE_OPEN_RE = re.compile(r'<atem:invoke\b[^<>]*?\bname="([^"<>]+)"[^<>]*>')
 _PARAMETER_RE = re.compile(
-    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:parameter>',
+    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)(</atem:parameter>|\Z)',
     re.DOTALL,
 )
+_PARAMETER_END = "</atem:parameter>"
 _INVOKE_END = "</atem:invoke>"
 _BODY_STATES = frozenset({ParserState.CONTENT, ParserState.REASONING})
 _MAX_HEADER_TOKENS = 64
@@ -101,7 +105,7 @@ def muse_config() -> ParserEngineConfig:
     markers = {"START": START, "MSG": MESSAGE, "EOM": EOM, "EOT": EOT}
     return ParserEngineConfig(
         name="muse",
-        terminals=markers,
+        terminals={**markers, "PARAM_END": _PARAMETER_END, "INVOKE_END": _INVOKE_END},
         token_id_terminals=markers,
         transitions={
             (state, terminal): transition
@@ -110,11 +114,12 @@ def muse_config() -> ParserEngineConfig:
                 ParserState.REASONING,
                 ParserState.CONTENT,
                 ParserState.TOOL_PREAMBLE,
+                ParserState.TOOL_ARGS,
             )
             for terminal, transition in routes.items()
         },
         initial_state=ParserState.MESSAGE_HEADER,
-        stream_arg_deltas=False,
+        arg_structural_chars=frozenset(">"),
         tool_args_json=False,
         strip_trailing_reasoning_whitespace=False,
     )
@@ -126,8 +131,8 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         self._header_tail = ""
         self._header_tail_token_count = 0
         self._tool_body = ""
-        self._tool_body_pos = 0
         self._routed_header = False
+        self.completed_invokes: set[int] = set()
 
     def finish(self) -> list[SemanticEvent]:
         events = self._process_scanner_items(self._scanner.flush_pending())
@@ -137,7 +142,6 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         self._message_header_buffer = ""
         self._message_header_token_count = 0
         self._tool_body = ""
-        self._tool_body_pos = 0
         self._record_reasoning_tokens(events)
         return events
 
@@ -145,6 +149,12 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         self, terminal: str, value: str, token_count: int = 0
     ) -> list[SemanticEvent]:
         events: list[SemanticEvent] = []
+        if terminal == "INVOKE_END" and self.state is ParserState.TOOL_ARGS:
+            self.completed_invokes.add(self.tool_index)
+            self.state = ParserState.TOOL_PREAMBLE
+            return [SemanticEvent(EventType.TOOL_CALL_END, tool_index=self.tool_index)]
+        if terminal in ("PARAM_END", "INVOKE_END"):
+            return self._emit_for_state(value, token_count)
         if terminal == "MSG":
             self._routed_header = True
             terminal, recipient = _route_header(self._take_header(events))
@@ -159,7 +169,6 @@ class MuseStreamingParserEngine(StreamingParserEngine):
             and (ParserState.TOOL_PREAMBLE, terminal) in self.config.transitions
         ):
             self._tool_body = ""
-            self._tool_body_pos = 0
         events.extend(super()._on_terminal(terminal, value, token_count))
         return events
 
@@ -215,23 +224,24 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         return super()._emit_for_state(tail, token_count)
 
     def _feed_tool_body(self, text: str) -> list[SemanticEvent]:
-        searched = len(self._tool_body)
         self._tool_body += text
-        events: list[SemanticEvent] = []
-        if self._tool_body.find(_INVOKE_END, max(searched - len(_INVOKE_END), 0)) < 0:
-            return events
-        for match in _INVOKE_RE.finditer(self._tool_body, self._tool_body_pos):
-            self._tool_body_pos = match.end()
-            self.tool_index += 1
-            events.extend(
-                SemanticEvent(event_type, value=event_value, tool_index=self.tool_index)
-                for event_type, event_value in (
-                    (EventType.TOOL_CALL_START, ""),
-                    (EventType.TOOL_NAME, match.group(1)),
-                    (EventType.ARG_VALUE_CHUNK, match.group(0)),
-                    (EventType.TOOL_CALL_END, ""),
-                )
-            )
+        if ">" not in text:
+            return []
+        match = _INVOKE_OPEN_RE.search(self._tool_body)
+        if match is None:
+            self._tool_body = self._tool_body[self._tool_body.rfind(">") + 1 :]
+            return []
+        self.tool_index += 1
+        self.state = ParserState.TOOL_ARGS
+        rest = self._tool_body[match.end() :]
+        self._tool_body = ""
+        events = [
+            SemanticEvent(EventType.TOOL_CALL_START, tool_index=self.tool_index),
+            SemanticEvent(EventType.TOOL_NAME, match.group(1), self.tool_index),
+            SemanticEvent(EventType.ARG_VALUE_CHUNK, match.group(), self.tool_index),
+        ]
+        if rest:
+            events.extend(self._emit_for_state(rest))
         return events
 
 
@@ -249,6 +259,7 @@ class MuseParser(ParserEngine):
         self._has_reasoning = True
         self._reasoning_ended = False
         self._arg_converter = self._convert_args
+        self._arg_value_extender = self._value_extender
         self._parameter_types = ParameterTypesCache()
         vocab = self.vocab
         self._message_ids = (vocab.get(MESSAGE),)
@@ -339,15 +350,55 @@ class MuseParser(ParserEngine):
             return name
         return head
 
-    def _convert_args(self, raw_args: str, partial: bool) -> str:
-        match = _INVOKE_RE.match(raw_args)
+    def _build_extracted_result(
+        self, *deltas: DeltaMessage | None
+    ) -> ExtractedToolCallInformation:
+        # A streamed name can precede a truncated invoke. Only return complete
+        # calls to non-streaming clients.
+        assert isinstance(self._engine, MuseStreamingParserEngine)
+        completed = self._engine.completed_invokes
+        self._tool_slots = [
+            slot for i, slot in enumerate(self._tool_slots) if i in completed
+        ]
+        return super()._build_extracted_result(*deltas)
+
+    def _parse_args(self, raw_args: str) -> tuple[dict[str, object], bool | None]:
+        """Return arguments and whether the open parameter (if any) can stream."""
+        match = _INVOKE_OPEN_RE.match(raw_args)
         if match is None:
-            return "{}"
+            return {}, None
         properties, extra = self._parameter_types.for_tools(self._tools).get(
             self._registered_name(match.group(1)), ({}, None)
         )
-        arguments = {
-            key: convert_value(raw, properties.get(key, extra), _decode_value)
-            for key, raw in _PARAMETER_RE.findall(match.group(2))
-        }
+        arguments = {}
+        for param in _PARAMETER_RE.finditer(raw_args, match.end()):
+            key, raw, close = param.groups()
+            types = properties.get(key, extra)
+            if not close:
+                if key in arguments or types != {"string"}:
+                    return arguments, False
+                arguments[key] = raw
+                return arguments, True
+            # Keep the first value because it may already be on the wire.
+            if key not in arguments:
+                arguments[key] = convert_value(raw, types, _decode_value)
+        return arguments, None
+
+    def _convert_args(self, raw_args: str, partial: bool) -> str:
+        arguments, _ = self._parse_args(raw_args)
         return json.dumps(arguments, ensure_ascii=False)
+
+    def _value_extender(self, raw_args: str) -> ArgValueExtender | None:
+        # The lexer holds split parameter closers until they are complete.
+        _, streams = self._parse_args(raw_args)
+        if streams is None:
+            return None
+
+        def extend(delta: str) -> str | None:
+            if _PARAMETER_END in delta:
+                return None
+            if not streams:
+                return ""
+            return json.dumps(delta, ensure_ascii=False)[1:-1]
+
+        return extend
