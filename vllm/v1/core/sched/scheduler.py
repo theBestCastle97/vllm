@@ -37,7 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.v1.core.encoder_cache_manager import (
@@ -323,6 +323,9 @@ class Scheduler(SchedulerInterface):
 
         self.max_num_encoder_input_tokens = (
             mm_budget.encoder_compute_budget if mm_budget else 0
+        )
+        self.embed_only_modalities: frozenset[str] = (
+            mm_budget.embed_only_modalities if mm_budget else frozenset()
         )
         encoder_cache_size = mm_budget.encoder_cache_size if mm_budget else 0
         manager_cls_obj = vllm_config.ec_manager_config.get_encoder_cache_manager_obj()
@@ -1063,11 +1066,14 @@ class Scheduler(SchedulerInterface):
                             )
                             if preempted_encoder_inputs:
                                 del scheduled_encoder_inputs[preempted_req_id]
-                                # Restore encoder compute budget if the preempted
-                                # request had encoder inputs scheduled in this step.
+                                # Restore encoder compute budget for inputs that
+                                # actually consumed it in this step.
                                 num_embeds_to_restore = sum(
                                     preempted_req.get_num_encoder_embeds(i)
                                     for i in preempted_encoder_inputs
+                                    if not self._skips_encoder_compute(
+                                        preempted_req.mm_features[i]
+                                    )
                                 )
                                 encoder_compute_budget += num_embeds_to_restore
                                 if iteration_details is not None:
@@ -2386,6 +2392,21 @@ class Scheduler(SchedulerInterface):
         for input_id in duplicate_input_ids:
             self.encoder_cache_manager.check_and_update_cache(request, input_id)
 
+    def _skips_encoder_compute(self, mm_feature: MultiModalFeatureSpec) -> bool:
+        """Whether this multimodal feature bypasses the encoder tower.
+
+        Pre-computed embeddings still occupy encoder cache slots, but do not
+        run the encoder tower and therefore consume no per-step encoder
+        compute budget.
+        """
+        if (
+            mm_feature.modality in self.embed_only_modalities
+            or mm_feature.modality == "prompt_embeds"
+        ):
+            return True
+        data = mm_feature.data
+        return data is not None and f"{mm_feature.modality}_embeds" in data
+
     def _plan_encoder_inputs(
         self,
         request: Request,
@@ -2611,11 +2632,15 @@ class Scheduler(SchedulerInterface):
                 and self.ec_connector is not None
                 and self.ec_connector.has_cache_item(item_identifier)
             )
-            # External loads need cache space but consume no encoder compute.
+            skips_encoder_compute = self._skips_encoder_compute(mm_feature)
+            # External loads and pre-computed embeddings need cache space
+            # but consume no encoder compute.
             if needs_readmission or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
-                num_encoder_embeds if load_from_connector else encoder_compute_budget,
+                num_encoder_embeds
+                if (load_from_connector or skips_encoder_compute)
+                else encoder_compute_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
@@ -2648,7 +2673,8 @@ class Scheduler(SchedulerInterface):
                 return [], 0, encoder_compute_budget, [], []
 
             num_embeds_to_schedule += num_encoder_embeds
-            encoder_compute_budget -= num_encoder_embeds
+            if not skips_encoder_compute:
+                encoder_compute_budget -= num_encoder_embeds
             mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
             encoder_inputs_to_schedule.append(i)
 

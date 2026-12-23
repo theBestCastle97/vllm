@@ -553,6 +553,44 @@ def test_encoder_cache_size_rejects_non_positive_values():
         _scheduler_config(max_num_batched_tokens=16384, encoder_cache_size=0)
 
 
+def test_embed_only_modality_does_not_inflate_compute_budget():
+    config = _scheduler_config(max_num_batched_tokens=4096)
+
+    compute_budget, cache_size = compute_mm_encoder_budget(
+        config,
+        {"image": 4096},
+        embed_only_mm_max_toks_per_item={"video": 76800},
+    )
+    assert compute_budget == 4096
+    assert cache_size == 76800
+
+
+def test_pure_embed_only_has_zero_compute_budget_and_nonzero_cache_size():
+    config = _scheduler_config(max_num_batched_tokens=4096)
+
+    compute_budget, cache_size = compute_mm_encoder_budget(
+        config,
+        {},
+        embed_only_mm_max_toks_per_item={"video": 76800},
+    )
+    assert compute_budget == 0
+    assert cache_size == 76800
+
+
+def test_disable_chunked_mm_input_ignores_embed_only_modality():
+    config = _scheduler_config(
+        max_num_batched_tokens=4096, disable_chunked_mm_input=True
+    )
+
+    compute_budget, cache_size = compute_mm_encoder_budget(
+        config,
+        {"image": 4096},
+        embed_only_mm_max_toks_per_item={"video": 76800},
+    )
+    assert compute_budget == 4096
+    assert cache_size == 76800
+
+
 def test_capacity_decides_whether_reuse_survives_another_request():
     """One item's encoder output is reusable by a later request only while it fits."""
     req_a = MockRequest("r1", ["imgA"], [4])

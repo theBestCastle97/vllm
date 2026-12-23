@@ -115,16 +115,23 @@ class MultiModalBudget:
             for modality in tower_modalities
             if modality in active_mm_max_toks_per_item
         }
+        embed_only_mm_max_toks_per_item = {
+            modality: active_mm_max_toks_per_item[modality]
+            for modality in embed_only_modalities
+            if modality in active_mm_max_toks_per_item
+        }
 
-        # Encoder budget is computed from all active modalities (including
-        # embedding-only ones that need encoder cache space).
+        # Compute budget is sized from tower modalities only; encoder cache
+        # capacity also accounts for embedding-only modalities.
         encoder_compute_budget, encoder_cache_size = compute_mm_encoder_budget(
             scheduler_config,
-            active_mm_max_toks_per_item,
+            tower_mm_max_toks_per_item,
+            embed_only_mm_max_toks_per_item=embed_only_mm_max_toks_per_item,
         )
 
         self.encoder_compute_budget = encoder_compute_budget
         self.encoder_cache_size = encoder_cache_size
+        self.embed_only_modalities: frozenset[str] = frozenset(embed_only_modalities)
 
         mm_max_items_per_prompt = dict[str, int]()
         mm_max_items_per_batch = dict[str, int]()

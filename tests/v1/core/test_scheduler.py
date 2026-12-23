@@ -11666,3 +11666,132 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize("compute_budget", [16, 0])
+def test_embed_only_input_skips_encoder_compute_budget(compute_budget: int):
+    """Embedding-only items consume encoder cache slots without consuming
+    per-step encoder compute budget, even when larger than the compute budget
+    or in pure embedding-only mode (compute budget == 0)."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        encoder_cache_size=128,
+    )
+    scheduler.max_num_encoder_input_tokens = compute_budget
+    scheduler.embed_only_modalities = frozenset({"video"})
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=128)
+
+    video_req, image_req, oversized_video_req = create_requests(
+        3,
+        num_tokens=160,
+        mm_hashes_list=[["vid1"], ["img1"], ["vid_too_big"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=100)],
+            [PlaceholderRange(offset=0, length=16)],
+            [PlaceholderRange(offset=0, length=140)],
+        ],
+        req_ids=["video_req", "image_req", "oversized_video_req"],
+    )
+    video_req.mm_features[0].modality = "video"
+    oversized_video_req.mm_features[0].modality = "video"
+
+    scheduler.add_request(video_req)
+    scheduler.add_request(image_req)
+    output = scheduler.schedule()
+
+    assert "video_req" in output.scheduled_encoder_inputs
+    assert output.scheduled_encoder_inputs["video_req"] == [0]
+    if compute_budget > 0:
+        # The 100-token video embed did not consume the 16-token compute budget.
+        assert output.scheduled_encoder_inputs["image_req"] == [0]
+        assert scheduler.encoder_cache_manager.num_free_slots == 128 - 100 - 16
+    else:
+        # Tower modality still respects compute_budget == 0.
+        assert "image_req" not in output.scheduled_encoder_inputs
+        assert scheduler.encoder_cache_manager.num_free_slots == 128 - 100
+
+    # Cache capacity is still enforced for embedding-only items.
+    scheduler.add_request(oversized_video_req)
+    output2 = scheduler.schedule()
+    assert "oversized_video_req" not in output2.scheduled_encoder_inputs
+
+
+def test_precomputed_embeds_payload_skips_encoder_compute_budget():
+    """A pre-computed `<modality>_embeds` payload for a tower modality also
+    skips encoder compute budget while still reserving encoder cache slots."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        encoder_cache_size=64,
+    )
+    scheduler.max_num_encoder_input_tokens = 0
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=64)
+
+    (request,) = create_requests(
+        1,
+        num_tokens=64,
+        mm_hashes_list=[["embed_img"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=32)]],
+        req_ids=["embed_req"],
+    )
+    request.mm_features[0].data = MultiModalKwargsItem(
+        {
+            "image_embeds": MultiModalFieldElem(
+                data=torch.zeros((32, 4)),
+                field=MultiModalBatchedField(),
+            )
+        }
+    )
+
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    assert output.scheduled_encoder_inputs == {"embed_req": [0]}
+    assert scheduler.encoder_cache_manager.num_free_slots == 64 - 32
+
+
+def test_same_step_preemption_does_not_over_refund_embed_only_budget():
+    """Preempting an embedding-only request in the same step must not refund
+    encoder compute budget it never consumed."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        scheduling_policy="priority",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=16,
+        num_blocks=9,
+        block_size=16,
+    )
+    scheduler.max_num_encoder_input_tokens = 1
+    scheduler.embed_only_modalities = frozenset({"video"})
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=16)
+
+    anchor, victim, urgent, later = create_requests(
+        4,
+        num_tokens=36,
+        req_ids=["anchor", "victim", "urgent", "later"],
+        mm_positions=[
+            [],
+            [PlaceholderRange(offset=32, length=4)],
+            [PlaceholderRange(offset=16, length=1)],
+            [PlaceholderRange(offset=16, length=1)],
+        ],
+    )
+    victim.mm_features[0].modality = "video"
+    victim.priority = 10
+
+    scheduler.add_request(anchor)
+    scheduler.add_request(victim)
+    scheduler.schedule()
+    scheduler.add_request(urgent)
+    scheduler.add_request(later)
+    scheduler.schedule()
+
+    # Preempting `victim` (4-token embed-only video) must not add 4 to the
+    # 1-token compute budget, so only `urgent` (1 token) fits this step.
+    out = scheduler.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    assert out.scheduled_encoder_inputs == {"urgent": [0]}

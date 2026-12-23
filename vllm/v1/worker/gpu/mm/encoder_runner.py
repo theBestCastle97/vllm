@@ -116,14 +116,15 @@ class EncoderRunner:
         budget: MultiModalBudget,
     ) -> None:
         """Profile multimodal encoder and temporary encoder cache memory."""
-        if (encoder_budget := budget.get_encoder_budget()) <= 0:
+        if not budget.mm_max_toks_per_item:
+            if budget.encoder_cache_size > 0:
+                logger.info(
+                    "Skipping encoder profiling for embedding-only mode "
+                    "(all modality limits=0 with enable_mm_embeds=True).",
+                )
             return
 
-        if not budget.mm_max_toks_per_item:
-            logger.info(
-                "Skipping encoder profiling for embedding-only mode "
-                "(all modality limits=0 with enable_mm_embeds=True).",
-            )
+        if (encoder_budget := budget.get_encoder_budget()) <= 0:
             return
 
         assert dummy_mm_inputs, "Dummy inputs should be generated for encoder profiling"

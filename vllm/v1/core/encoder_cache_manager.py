@@ -485,6 +485,8 @@ class EncoderCacheManager:
 def compute_mm_encoder_budget(
     scheduler_config: "SchedulerConfig",
     mm_max_toks_per_item: Mapping[str, int],
+    *,
+    embed_only_mm_max_toks_per_item: Mapping[str, int] | None = None,
 ) -> tuple[int, int]:
     """Compute the encoder cache budget based on the model and scheduler
     configurations for a multimodal model.
@@ -492,7 +494,12 @@ def compute_mm_encoder_budget(
     Args:
         scheduler_config: Scheduler configuration.
         mm_max_toks_per_item: The maximum number of tokens per item for each
-            non-text modality.
+            non-text modality that passes through the encoder tower.
+        embed_only_mm_max_toks_per_item: The maximum number of tokens per item
+            for each embedding-only modality (``limit == 0`` with
+            ``enable_mm_embeds=True``). These bypass the encoder tower, so they
+            are included when sizing the encoder cache but do not raise the
+            per-step encoder compute budget.
 
     Returns:
         - Compute budget for encoder execution, measured in number of tokens
@@ -501,7 +508,11 @@ def compute_mm_encoder_budget(
             from the input sequence.
 
     """
-    if not mm_max_toks_per_item:
+    cache_mm_max_toks_per_item = {
+        **mm_max_toks_per_item,
+        **(embed_only_mm_max_toks_per_item or {}),
+    }
+    if not cache_mm_max_toks_per_item:
         logger.warning(
             "All non-text modalities supported by the model have been "
             "explicitly disabled via limit_mm_per_prompt. Encoder cache will "
@@ -509,33 +520,41 @@ def compute_mm_encoder_budget(
         )
         return 0, 0
 
-    max_tokens_per_mm_item = max(mm_max_toks_per_item.values())
-
-    if (
-        scheduler_config.disable_chunked_mm_input
-        and max_tokens_per_mm_item > scheduler_config.max_num_batched_tokens
-    ):
-        raise ValueError(
-            "Chunked MM input disabled but max_tokens_per_mm_item "
-            f"({max_tokens_per_mm_item}) is larger than max_num_batched_tokens"
-            f" ({scheduler_config.max_num_batched_tokens}). Please increase "
-            "max_num_batched_tokens."
+    if mm_max_toks_per_item:
+        max_tower_tokens_per_mm_item = max(mm_max_toks_per_item.values())
+        if (
+            scheduler_config.disable_chunked_mm_input
+            and max_tower_tokens_per_mm_item > scheduler_config.max_num_batched_tokens
+        ):
+            raise ValueError(
+                "Chunked MM input disabled but max_tokens_per_mm_item "
+                f"({max_tower_tokens_per_mm_item}) is larger than "
+                "max_num_batched_tokens"
+                f" ({scheduler_config.max_num_batched_tokens}). Please increase "
+                "max_num_batched_tokens."
+            )
+        encoder_compute_budget = max(
+            scheduler_config.max_num_encoder_input_tokens,
+            max_tower_tokens_per_mm_item,
         )
+    else:
+        encoder_compute_budget = 0
 
-    encoder_compute_budget = max(
-        scheduler_config.max_num_encoder_input_tokens, max_tokens_per_mm_item
-    )
+    max_cache_tokens_per_mm_item = max(cache_mm_max_toks_per_item.values())
     # None when a config was built without `__post_init__` resolution.
     requested_cache_size = (
         scheduler_config.encoder_cache_size or scheduler_config.max_num_batched_tokens
     )
-    encoder_cache_size = max(requested_cache_size, max_tokens_per_mm_item)
+    encoder_cache_size = max(requested_cache_size, max_cache_tokens_per_mm_item)
     if encoder_cache_size > requested_cache_size:
         logger.warning(
             "Raising encoder_cache_size from %d to %d tokens so one %s item fits.",
             requested_cache_size,
             encoder_cache_size,
-            max(mm_max_toks_per_item, key=lambda m: mm_max_toks_per_item[m]),
+            max(
+                cache_mm_max_toks_per_item,
+                key=lambda m: cache_mm_max_toks_per_item[m],
+            ),
         )
 
     return encoder_compute_budget, encoder_cache_size
